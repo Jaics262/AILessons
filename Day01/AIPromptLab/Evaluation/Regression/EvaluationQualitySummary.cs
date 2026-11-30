@@ -5,6 +5,8 @@ using System.Text;
 // The text copies the JSON fields. It does not run the regression gate or apply its policy.
 // A missing count or rate is "not recorded". 0 is a real rate, not a stand-in for a missing value.
 // There is no timestamp. The same report produces the same markdown.
+// Comparability is included only when the report recorded it. A report without that section
+// keeps the same markdown, including the pull-request summary.
 // Write creates the summary directory when it does not already exist.
 public static class EvaluationQualitySummary
 {
@@ -41,6 +43,28 @@ public static class EvaluationQualitySummary
             foreach (var reason in report.FailureReasons)
             {
                 lines.Add($"- {reason}");
+            }
+        }
+
+        if (report.Comparability is EvaluationReportComparability comparability)
+        {
+            lines.Add("");
+            lines.Add("## Comparability");
+            lines.Add("");
+            lines.Add($"Like-for-like: {(comparability.CanCompareLikeForLike ? "yes" : "no")}");
+            lines.Add($"Dataset fingerprints: {FormatMatch(comparability.DatasetMatch)}");
+            lines.Add($"Policy fingerprints: {FormatMatch(comparability.PolicyMatch)}");
+            lines.Add("");
+            if (comparability.Findings.Count == 0)
+            {
+                lines.Add("None.");
+            }
+            else
+            {
+                foreach (var finding in comparability.Findings)
+                {
+                    lines.Add($"- {finding}");
+                }
             }
         }
 
@@ -89,4 +113,19 @@ public static class EvaluationQualitySummary
 
     private static string FormatNumber(double value) =>
         value.ToString("0.###", CultureInfo.InvariantCulture);
+
+    private static string FormatMatch(bool? match)
+    {
+        if (match is true)
+        {
+            return "match";
+        }
+
+        if (match is false)
+        {
+            return "differ";
+        }
+
+        return NotRecorded;
+    }
 }

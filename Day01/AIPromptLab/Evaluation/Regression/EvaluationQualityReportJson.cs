@@ -5,6 +5,7 @@ using System.Text.Json;
 // Property names are camelCase and fixed. Every property is written.
 // A missing count or rate is JSON null.
 // Metadata is written only when the run recorded it. A saved report without metadata still loads.
+// Comparability is written only when a baseline report was compared. A saved report without it still loads.
 // Indentation uses \n, so the same report fields have the same bytes on every machine.
 // The timestamp inside metadata changes with the run. The fingerprints do not, for the same file bytes.
 // Write creates the report directory when it does not already exist.
@@ -35,6 +36,16 @@ public static class EvaluationQualityReportJson
 
     public const string RunTimestampUtcProperty = "runTimestampUtc";
 
+    public const string ComparabilityProperty = "comparability";
+
+    public const string DatasetMatchProperty = "datasetMatch";
+
+    public const string PolicyMatchProperty = "policyMatch";
+
+    public const string CanCompareLikeForLikeProperty = "canCompareLikeForLike";
+
+    public const string FindingsProperty = "findings";
+
     private static readonly HashSet<string> PropertyNames = new(StringComparer.Ordinal)
     {
         StatusProperty,
@@ -45,7 +56,8 @@ public static class EvaluationQualityReportJson
         FailureRateChangePercentagePointsProperty,
         FailureReasonsProperty,
         ExitCodeProperty,
-        MetadataProperty
+        MetadataProperty,
+        ComparabilityProperty
     };
 
     private static readonly HashSet<string> MetadataPropertyNames = new(StringComparer.Ordinal)
@@ -53,6 +65,14 @@ public static class EvaluationQualityReportJson
         DatasetFingerprintProperty,
         PolicyFingerprintProperty,
         RunTimestampUtcProperty
+    };
+
+    private static readonly HashSet<string> ComparabilityPropertyNames = new(StringComparer.Ordinal)
+    {
+        DatasetMatchProperty,
+        PolicyMatchProperty,
+        CanCompareLikeForLikeProperty,
+        FindingsProperty
     };
 
     public static string Serialize(EvaluationQualityReport report)
@@ -90,6 +110,24 @@ public static class EvaluationQualityReportJson
                 WriteFingerprint(writer, DatasetFingerprintProperty, metadata.DatasetFingerprint);
                 WriteFingerprint(writer, PolicyFingerprintProperty, metadata.PolicyFingerprint);
                 writer.WriteString(RunTimestampUtcProperty, metadata.RunTimestampUtcText);
+                writer.WriteEndObject();
+            }
+
+            if (report.Comparability is EvaluationReportComparability comparability)
+            {
+                writer.WritePropertyName(ComparabilityProperty);
+                writer.WriteStartObject();
+                WriteNullableBoolean(writer, DatasetMatchProperty, comparability.DatasetMatch);
+                WriteNullableBoolean(writer, PolicyMatchProperty, comparability.PolicyMatch);
+                writer.WriteBoolean(CanCompareLikeForLikeProperty, comparability.CanCompareLikeForLike);
+                writer.WritePropertyName(FindingsProperty);
+                writer.WriteStartArray();
+                foreach (var finding in comparability.Findings)
+                {
+                    writer.WriteStringValue(finding);
+                }
+
+                writer.WriteEndArray();
                 writer.WriteEndObject();
             }
 
@@ -184,7 +222,8 @@ public static class EvaluationQualityReportJson
                 ReadNullableDouble(properties, FailureRateChangePercentagePointsProperty),
                 ReadReasons(properties),
                 ReadInt32(properties, ExitCodeProperty),
-                ReadMetadata(properties));
+                ReadMetadata(properties),
+                ReadComparability(properties));
         }
         catch (ArgumentException exception)
         {
@@ -300,6 +339,17 @@ public static class EvaluationQualityReportJson
         writer.WriteNull(name);
     }
 
+    private static void WriteNullableBoolean(Utf8JsonWriter writer, string name, bool? value)
+    {
+        if (value is bool match)
+        {
+            writer.WriteBoolean(name, match);
+            return;
+        }
+
+        writer.WriteNull(name);
+    }
+
     private static void WriteFingerprint(Utf8JsonWriter writer, string name, string? fingerprint)
     {
         if (fingerprint is null)
@@ -391,5 +441,93 @@ public static class EvaluationQualityReportJson
         }
 
         return timestamp;
+    }
+
+    private static EvaluationReportComparability? ReadComparability(
+        IReadOnlyDictionary<string, JsonElement> properties)
+    {
+        if (!properties.TryGetValue(ComparabilityProperty, out var element))
+        {
+            return null;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonException($"'{ComparabilityProperty}' must be an object.");
+        }
+
+        var comparability = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var property in element.EnumerateObject())
+        {
+            if (!comparability.TryAdd(property.Name, property.Value))
+            {
+                throw new JsonException(
+                    $"The quality report property '{property.Name}' is listed more than once.");
+            }
+        }
+
+        foreach (var name in comparability.Keys)
+        {
+            if (!ComparabilityPropertyNames.Contains(name))
+            {
+                throw new JsonException(
+                    $"The quality report property '{name}' is not recognized.");
+            }
+        }
+
+        return new EvaluationReportComparability(
+            ReadNullableBoolean(comparability, DatasetMatchProperty),
+            ReadNullableBoolean(comparability, PolicyMatchProperty),
+            ReadBoolean(comparability, CanCompareLikeForLikeProperty),
+            ReadFindings(comparability));
+    }
+
+    private static bool? ReadNullableBoolean(IReadOnlyDictionary<string, JsonElement> properties, string name)
+    {
+        var element = Require(properties, name);
+        if (element.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (element.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            throw new JsonException($"'{name}' must be true, false, or null.");
+        }
+
+        return element.GetBoolean();
+    }
+
+    private static bool ReadBoolean(IReadOnlyDictionary<string, JsonElement> properties, string name)
+    {
+        var element = Require(properties, name);
+        if (element.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            throw new JsonException($"'{name}' must be true or false.");
+        }
+
+        return element.GetBoolean();
+    }
+
+    private static IReadOnlyList<string> ReadFindings(IReadOnlyDictionary<string, JsonElement> properties)
+    {
+        var element = Require(properties, FindingsProperty);
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            throw new JsonException($"'{FindingsProperty}' must be an array of strings.");
+        }
+
+        var findings = new List<string>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || item.GetString() is not string finding)
+            {
+                throw new JsonException("A comparability finding must be a string.");
+            }
+
+            findings.Add(finding);
+        }
+
+        return findings;
     }
 }
