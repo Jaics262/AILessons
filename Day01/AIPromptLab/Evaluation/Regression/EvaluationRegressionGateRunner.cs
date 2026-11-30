@@ -26,6 +26,17 @@ using System.Text.Json;
 // the policy bytes that were read, and the UTC time of this run.
 // A command that omits --policy fingerprints the default policy's canonical JSON.
 // A missing input leaves that fingerprint null. The timestamp still records the run.
+// --baseline-report loads a saved quality report and compares its fingerprints with this run.
+// EvaluationReportComparability owns that comparison. The gate does not apply its policy again.
+// Like-for-like comparison requires matching dataset fingerprints. A different dataset is reported
+// and does not change the gate's 0 or 1 exit code. A different policy is its own finding:
+// the thresholds changed, and the measured rates can still be compared.
+// A missing fingerprint is unknown, not a match. A report saved before fingerprints existed
+// is insufficient metadata, not a match.
+// A missing or invalid baseline report exits 2. The gate does not run, so a broken report
+// is not a quality regression. The error output names that file.
+// This option cannot be combined with --validate-policy.
+// The baseline report path is used as given, the same way a snapshot path is used.
 // A missing or invalid snapshot still has an outcome: status Failed, exit code 2, and the file error.
 // An invalid policy has the same outcome. Counts from a snapshot that did load are kept.
 // The report includes that outcome when a report path was given. A count or rate that was not loaded
@@ -47,7 +58,7 @@ public static class EvaluationRegressionGateRunner
     public const int InvalidSnapshotExitCode = 2;
 
     public const string Usage =
-        $"Usage: {CommandName} --baseline <snapshot.json> --candidate <snapshot.json> [--policy <policy.json>] [--report <report.json>] | {CommandName} --validate-policy --policy <policy.json>";
+        $"Usage: {CommandName} --baseline <snapshot.json> --candidate <snapshot.json> [--policy <policy.json>] [--report <report.json>] [--baseline-report <quality.json>] | {CommandName} --validate-policy --policy <policy.json>";
 
     private const string BaselineOption = "--baseline";
 
@@ -56,6 +67,8 @@ public static class EvaluationRegressionGateRunner
     private const string PolicyOption = "--policy";
 
     private const string ReportOption = "--report";
+
+    private const string BaselineReportOption = "--baseline-report";
 
     private const string ValidatePolicyOption = "--validate-policy";
 
@@ -76,6 +89,7 @@ public static class EvaluationRegressionGateRunner
                 out var candidatePath,
                 out var policyPath,
                 out var reportPath,
+                out var baselineReportPath,
                 out var validatePolicy,
                 out var parseError))
         {
@@ -96,7 +110,8 @@ public static class EvaluationRegressionGateRunner
                 output,
                 error,
                 reportPath: reportPath,
-                runTimestampUtc: runTimestampUtc);
+                runTimestampUtc: runTimestampUtc,
+                baselineReportPath: baselineReportPath);
         }
 
         if (reportPath is not null && string.IsNullOrWhiteSpace(reportPath))
@@ -118,9 +133,11 @@ public static class EvaluationRegressionGateRunner
                 baselinePath,
                 candidatePath,
                 reportPath,
+                output,
                 error,
                 policyContent,
-                runTimestampUtc);
+                runTimestampUtc,
+                baselineReportPath);
         }
 
         return Run(
@@ -131,7 +148,8 @@ public static class EvaluationRegressionGateRunner
             policy,
             reportPath: reportPath,
             policyContent: policyContent,
-            runTimestampUtc: runTimestampUtc);
+            runTimestampUtc: runTimestampUtc,
+            baselineReportPath: baselineReportPath);
     }
 
     public static string ProjectDirectory()
@@ -171,7 +189,8 @@ public static class EvaluationRegressionGateRunner
         string? reportPath = null,
         string? reportBaseDirectory = null,
         byte[]? policyContent = null,
-        DateTimeOffset? runTimestampUtc = null)
+        DateTimeOffset? runTimestampUtc = null,
+        string? baselineReportPath = null)
     {
         output ??= Console.Out;
         error ??= Console.Error;
@@ -183,6 +202,12 @@ public static class EvaluationRegressionGateRunner
             return InvalidSnapshotExitCode;
         }
 
+        if (baselineReportPath is not null && string.IsNullOrWhiteSpace(baselineReportPath))
+        {
+            error.WriteLine($"The {BaselineReportOption} file was not provided. {Usage}");
+            return InvalidSnapshotExitCode;
+        }
+
         var reportDisplayPath = reportPath;
         if (reportPath is not null)
         {
@@ -191,7 +216,18 @@ public static class EvaluationRegressionGateRunner
 
         var baselineReady = TryRead(baselinePath, "baseline", out var baseline, out var baselineContent, out var baselineError);
         var candidateReady = TryRead(candidatePath, "candidate", out var candidate, out var candidateContent, out var candidateError);
-        if (!baselineReady || !candidateReady || baseline is null || candidate is null)
+        var baselineReportReady = true;
+        EvaluationQualityReport? baselineReport = null;
+        var baselineReportError = "";
+        if (baselineReportPath is not null)
+        {
+            baselineReportReady = TryReadBaselineReport(
+                baselineReportPath,
+                out baselineReport,
+                out baselineReportError);
+        }
+
+        if (!baselineReady || !candidateReady || !baselineReportReady || baseline is null || candidate is null)
         {
             var reasons = new List<string>();
             if (!baselineReady)
@@ -206,18 +242,24 @@ public static class EvaluationRegressionGateRunner
                 reasons.Add(candidateError);
             }
 
+            if (!baselineReportReady)
+            {
+                error.WriteLine(baselineReportError);
+                reasons.Add(baselineReportError);
+            }
+
+            var detailed = PrepareReport(
+                EvaluationQualityReport.FromInvalidInput(baseline, candidate, reasons),
+                baselineContent,
+                candidateContent,
+                policyContent,
+                policy,
+                timestamp,
+                baselineReport);
+            WriteComparability(output, detailed);
             if (reportPath is not null)
             {
-                TryWriteReport(
-                    reportPath,
-                    reportDisplayPath ?? reportPath,
-                    EvaluationQualityReport.FromSnapshotLoadFailure(baseline, candidate, reasons),
-                    error,
-                    baselineContent,
-                    candidateContent,
-                    policyContent,
-                    policy,
-                    timestamp);
+                TryWriteReport(reportPath, reportDisplayPath ?? reportPath, detailed, error);
             }
 
             return InvalidSnapshotExitCode;
@@ -226,18 +268,18 @@ public static class EvaluationRegressionGateRunner
         var result = EvaluationRegressionGate.Evaluate(baseline, candidate, policy);
         output.WriteLine(result.Report);
         var exitCode = result.Passed ? PassedExitCode : FailedExitCode;
+        var recorded = PrepareReport(
+            EvaluationQualityReport.From(result),
+            baselineContent,
+            candidateContent,
+            policyContent,
+            policy,
+            timestamp,
+            baselineReport);
+        WriteComparability(output, recorded);
         if (reportPath is not null)
         {
-            TryWriteReport(
-                reportPath,
-                reportDisplayPath ?? reportPath,
-                EvaluationQualityReport.From(result),
-                error,
-                baselineContent,
-                candidateContent,
-                policyContent,
-                policy,
-                timestamp);
+            TryWriteReport(reportPath, reportDisplayPath ?? reportPath, recorded, error);
         }
 
         return exitCode;
@@ -249,6 +291,7 @@ public static class EvaluationRegressionGateRunner
         out string candidatePath,
         out string? policyPath,
         out string? reportPath,
+        out string? baselineReportPath,
         out bool validatePolicy,
         out string error)
     {
@@ -256,6 +299,7 @@ public static class EvaluationRegressionGateRunner
         candidatePath = "";
         policyPath = null;
         reportPath = null;
+        baselineReportPath = null;
         validatePolicy = false;
         if (!IsInvocation(args))
         {
@@ -268,6 +312,7 @@ public static class EvaluationRegressionGateRunner
         string? candidate = null;
         string? policy = null;
         string? report = null;
+        string? baselineReport = null;
         var validate = false;
         for (var index = 1; index < arguments.Count; index++)
         {
@@ -312,6 +357,16 @@ public static class EvaluationRegressionGateRunner
                 continue;
             }
 
+            if (IsOption(argument, BaselineReportOption))
+            {
+                if (!TryTakeOption(arguments, ref index, argument, BaselineReportOption, ref baselineReport, out error))
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
             if (IsOption(argument, ValidatePolicyOption))
             {
                 if (validate)
@@ -336,10 +391,10 @@ public static class EvaluationRegressionGateRunner
 
         if (validate)
         {
-            if (baseline is not null || candidate is not null || report is not null)
+            if (baseline is not null || candidate is not null || report is not null || baselineReport is not null)
             {
                 error =
-                    $"The {ValidatePolicyOption} option cannot be used with {BaselineOption}, {CandidateOption}, or {ReportOption}. {Usage}";
+                    $"The {ValidatePolicyOption} option cannot be used with {BaselineOption}, {CandidateOption}, {ReportOption}, or {BaselineReportOption}. {Usage}";
                 return false;
             }
 
@@ -365,6 +420,7 @@ public static class EvaluationRegressionGateRunner
         candidatePath = candidate;
         policyPath = policy;
         reportPath = report;
+        baselineReportPath = baselineReport;
         error = "";
         return true;
     }
@@ -412,6 +468,7 @@ public static class EvaluationRegressionGateRunner
         IsOption(argument, CandidateOption) ||
         IsOption(argument, PolicyOption) ||
         IsOption(argument, ReportOption) ||
+        IsOption(argument, BaselineReportOption) ||
         IsOption(argument, ValidatePolicyOption);
 
     private static string ResolveReportPath(string path, string? baseDirectory)
@@ -428,25 +485,45 @@ public static class EvaluationRegressionGateRunner
     private static bool IsProject(string directory) =>
         File.Exists(Path.Combine(directory, "AIPromptLab.csproj"));
 
-    private static void TryWriteReport(
-        string path,
-        string displayPath,
+    private static EvaluationQualityReport PrepareReport(
         EvaluationQualityReport report,
-        TextWriter error,
         byte[]? baselineContent,
         byte[]? candidateContent,
         byte[]? policyContent,
         EvaluationRegressionPolicy? appliedPolicy,
-        DateTimeOffset runTimestampUtc)
+        DateTimeOffset runTimestampUtc,
+        EvaluationQualityReport? baselineReport)
+    {
+        var detailed = report.WithMetadata(new EvaluationRunMetadata(
+            DatasetFingerprint(baselineContent, candidateContent),
+            PolicyFingerprint(policyContent, appliedPolicy),
+            runTimestampUtc));
+        if (baselineReport is null)
+        {
+            return detailed;
+        }
+
+        return detailed.WithComparability(
+            EvaluationReportComparability.Compare(baselineReport.Metadata, detailed.Metadata));
+    }
+
+    private static void WriteComparability(TextWriter output, EvaluationQualityReport report)
+    {
+        if (report.Comparability is EvaluationReportComparability comparability)
+        {
+            output.WriteLine(comparability.Report);
+        }
+    }
+
+    private static void TryWriteReport(
+        string path,
+        string displayPath,
+        EvaluationQualityReport report,
+        TextWriter error)
     {
         try
         {
-            EvaluationQualityReportJson.Write(
-                path,
-                report.WithMetadata(new EvaluationRunMetadata(
-                    DatasetFingerprint(baselineContent, candidateContent),
-                    PolicyFingerprint(policyContent, appliedPolicy),
-                    runTimestampUtc)));
+            EvaluationQualityReportJson.Write(path, report);
         }
         catch (IOException exception)
         {
@@ -465,10 +542,13 @@ public static class EvaluationRegressionGateRunner
         string baselinePath,
         string candidatePath,
         string? reportPath,
+        TextWriter? output,
         TextWriter error,
         byte[]? policyContent,
-        DateTimeOffset? runTimestampUtc)
+        DateTimeOffset? runTimestampUtc,
+        string? baselineReportPath)
     {
+        output ??= Console.Out;
         error.WriteLine(policyError);
         var reasons = new List<string> { policyError };
         var baselineReady = TryRead(baselinePath, "baseline", out var baseline, out var baselineContent, out var baselineError);
@@ -485,19 +565,35 @@ public static class EvaluationRegressionGateRunner
             reasons.Add(candidateError);
         }
 
+        EvaluationQualityReport? baselineReport = null;
+        if (baselineReportPath is not null)
+        {
+            if (string.IsNullOrWhiteSpace(baselineReportPath))
+            {
+                var missing = $"The {BaselineReportOption} file was not provided. {Usage}";
+                error.WriteLine(missing);
+                reasons.Add(missing);
+            }
+            else if (!TryReadBaselineReport(baselineReportPath, out baselineReport, out var baselineReportError))
+            {
+                error.WriteLine(baselineReportError);
+                reasons.Add(baselineReportError);
+            }
+        }
+
+        var detailed = PrepareReport(
+            EvaluationQualityReport.FromInvalidInput(baseline, candidate, reasons),
+            baselineContent,
+            candidateContent,
+            policyContent,
+            appliedPolicy: null,
+            ToUtc(runTimestampUtc),
+            baselineReport);
+        WriteComparability(output, detailed);
         if (reportPath is not null)
         {
             var reportDisplayPath = reportPath;
-            TryWriteReport(
-                ResolveReportPath(reportPath, null),
-                reportDisplayPath,
-                EvaluationQualityReport.FromInvalidInput(baseline, candidate, reasons),
-                error,
-                baselineContent,
-                candidateContent,
-                policyContent,
-                appliedPolicy: null,
-                ToUtc(runTimestampUtc));
+            TryWriteReport(ResolveReportPath(reportPath, null), reportDisplayPath, detailed, error);
         }
 
         return InvalidSnapshotExitCode;
@@ -554,6 +650,31 @@ public static class EvaluationRegressionGateRunner
         catch (JsonException exception)
         {
             error = $"The policy file '{path}' is not valid. {exception.Message}";
+            return false;
+        }
+
+        error = "";
+        return true;
+    }
+
+    private static bool TryReadBaselineReport(
+        string path,
+        out EvaluationQualityReport? report,
+        out string error)
+    {
+        report = null;
+        if (!TryReadFile(path, $"The baseline report '{path}'", out _, out var json, out error))
+        {
+            return false;
+        }
+
+        try
+        {
+            report = EvaluationQualityReportJson.Deserialize(json);
+        }
+        catch (JsonException exception)
+        {
+            error = $"The baseline report '{path}' is not valid. {exception.Message}";
             return false;
         }
 

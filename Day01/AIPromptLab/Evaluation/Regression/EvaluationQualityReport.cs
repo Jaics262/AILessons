@@ -7,6 +7,9 @@
 // Metadata, when a run recorded it, names the dataset and policy bytes and the UTC time of that run.
 // The same input bytes keep the same fingerprints. The timestamp changes when the run time changes.
 // Those fingerprints do not make a nondeterministic evaluation repeat.
+// Comparability, when a baseline report was compared, records whether that report and this run
+// used the same dataset bytes. A missing fingerprint stays unknown there. It is not a match.
+// Policy fingerprint differences are recorded in that section and do not change this exit code.
 public sealed class EvaluationQualityReport
 {
     public const string PassedStatus = "Passed";
@@ -22,7 +25,8 @@ public sealed class EvaluationQualityReport
         double? failureRateChangePercentagePoints,
         IReadOnlyList<string> failureReasons,
         int exitCode,
-        EvaluationRunMetadata? metadata = null)
+        EvaluationRunMetadata? metadata = null,
+        EvaluationReportComparability? comparability = null)
     {
         Status = RequireStatus(status);
         BaselineCaseCount = RequireCount(baselineCaseCount);
@@ -33,6 +37,7 @@ public sealed class EvaluationQualityReport
         FailureReasons = failureReasons;
         ExitCode = RequireExitCode(exitCode, Status, FailureReasons);
         Metadata = metadata;
+        Comparability = comparability;
     }
 
     public string Status { get; }
@@ -52,6 +57,8 @@ public sealed class EvaluationQualityReport
     public int ExitCode { get; }
 
     public EvaluationRunMetadata? Metadata { get; }
+
+    public EvaluationReportComparability? Comparability { get; }
 
     public static EvaluationQualityReport From(EvaluationRegressionResult result)
     {
@@ -123,7 +130,8 @@ public sealed class EvaluationQualityReport
         double? failureRateChangePercentagePoints,
         IReadOnlyList<string> failureReasons,
         int exitCode,
-        EvaluationRunMetadata? metadata = null)
+        EvaluationRunMetadata? metadata = null,
+        EvaluationReportComparability? comparability = null)
     {
         return new EvaluationQualityReport(
             status,
@@ -134,7 +142,8 @@ public sealed class EvaluationQualityReport
             failureRateChangePercentagePoints,
             CopyReasons(failureReasons),
             exitCode,
-            metadata);
+            metadata,
+            comparability);
     }
 
     public EvaluationQualityReport WithMetadata(EvaluationRunMetadata metadata)
@@ -149,7 +158,24 @@ public sealed class EvaluationQualityReport
             FailureRateChangePercentagePoints,
             FailureReasons,
             ExitCode,
-            metadata);
+            metadata,
+            Comparability);
+    }
+
+    public EvaluationQualityReport WithComparability(EvaluationReportComparability comparability)
+    {
+        ArgumentNullException.ThrowIfNull(comparability);
+        return new EvaluationQualityReport(
+            Status,
+            BaselineCaseCount,
+            CandidateCaseCount,
+            BaselineFailureRate,
+            CandidateFailureRate,
+            FailureRateChangePercentagePoints,
+            FailureReasons,
+            ExitCode,
+            Metadata,
+            comparability);
     }
 
     public EvaluationQualityReport WithoutMetadata()
@@ -167,7 +193,9 @@ public sealed class EvaluationQualityReport
             CandidateFailureRate,
             FailureRateChangePercentagePoints,
             FailureReasons,
-            ExitCode);
+            ExitCode,
+            null,
+            Comparability);
     }
 
     private static string RequireStatus(string status)

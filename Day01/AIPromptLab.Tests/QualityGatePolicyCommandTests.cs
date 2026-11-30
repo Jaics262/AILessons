@@ -424,7 +424,7 @@ public sealed class QualityGatePolicyCommandTests
         Assert.Contains("The --validate-policy option does not take a value.", valued.Error, StringComparison.Ordinal);
         Assert.Equal(EvaluationRegressionGateRunner.InvalidSnapshotExitCode, combined.ExitCode);
         Assert.Contains(
-            "The --validate-policy option cannot be used with --baseline, --candidate, or --report.",
+            "The --validate-policy option cannot be used with --baseline, --candidate, --report, or --baseline-report.",
             combined.Error,
             StringComparison.Ordinal);
         Assert.DoesNotContain(missingSnapshot, combined.Error, StringComparison.Ordinal);
