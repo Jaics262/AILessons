@@ -34,9 +34,126 @@ public sealed class EvaluationCaseComparisonTests
         Assert.True(comparison.Improvements[0].CandidatePassed);
         Assert.Equal(EvaluationCaseClassification.UnchangedPass, comparison.UnchangedPasses[0].Classification);
         Assert.Equal(EvaluationCaseClassification.UnchangedFailure, comparison.UnchangedFailures[0].Classification);
+        Assert.Null(comparison.CategorySummary);
         Assert.Equal(ExpectedSummary, comparison.Report);
         Assert.Equal(comparison.Report, comparison.ToString());
         Assert.DoesNotContain('\r', comparison.Report);
+        Assert.DoesNotContain("Category:", comparison.Report, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Report_appends_the_category_summary_after_the_case_counts()
+    {
+        var baseline = new[]
+        {
+            Case("CASE-001", passed: true),
+            Case("CASE-002", passed: true),
+            Case("CASE-003", passed: false),
+            Case("CASE-004", passed: false)
+        };
+        var candidate = new[]
+        {
+            Case("CASE-004", passed: false),
+            Case("CASE-002", passed: false),
+            Case("CASE-001", passed: true),
+            Case("CASE-003", passed: true)
+        };
+        var categories = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["CASE-002"] = "Retrieval",
+            ["CASE-001"] = "Retrieval",
+            ["CASE-004"] = "Groundedness",
+            ["CASE-003"] = "Groundedness"
+        };
+
+        var comparison = EvaluationCaseComparison.Compare(baseline, candidate);
+        var categorized = EvaluationCaseComparison.Compare(baseline, candidate, categories);
+
+        Assert.Equal(["CASE-002"], Ids(categorized.Regressions));
+        Assert.Equal(["CASE-003"], Ids(categorized.Improvements));
+        Assert.Equal(["CASE-001"], Ids(categorized.UnchangedPasses));
+        Assert.Equal(["CASE-004"], Ids(categorized.UnchangedFailures));
+        Assert.Equal(["Groundedness", "Retrieval"], categorized.CategorySummary!.Categories.Select(item => item.Category).ToArray());
+        Assert.Equal(0, categorized.CategorySummary.Categories[0].Regressions);
+        Assert.Equal(1, categorized.CategorySummary.Categories[0].Improvements);
+        Assert.Equal(1, categorized.CategorySummary.Categories[0].UnchangedFailures);
+        Assert.Equal(2, categorized.CategorySummary.Categories[0].TotalCases);
+        Assert.Equal(1, categorized.CategorySummary.Categories[1].Regressions);
+        Assert.Equal(1, categorized.CategorySummary.Categories[1].UnchangedPasses);
+        Assert.Equal(2, categorized.CategorySummary.Categories[1].TotalCases);
+        Assert.Equal(comparison.Report + "\n\n" + categorized.CategorySummary.Report, categorized.Report);
+        Assert.Equal(
+            string.Join(
+                '\n',
+                ExpectedSummary,
+                "",
+                "Category: Groundedness",
+                "  Total cases:        2",
+                "  Regressions:        0",
+                "  Improvements:       1",
+                "  Unchanged passes:   0",
+                "  Unchanged failures: 1",
+                "",
+                "Category: Retrieval",
+                "  Total cases:        2",
+                "  Regressions:        1",
+                "  Improvements:       0",
+                "  Unchanged passes:   1",
+                "  Unchanged failures: 0"),
+            categorized.Report);
+        Assert.Equal(categorized.Report, categorized.ToString());
+        Assert.DoesNotContain('\r', categorized.Report);
+    }
+
+    [Fact]
+    public void Report_keeps_the_category_summary_empty_when_the_evaluation_has_no_cases()
+    {
+        var baseline = EvaluationPipeline.Evaluate([]);
+        var candidate = EvaluationPipeline.Evaluate([]);
+
+        var categorized = EvaluationCaseComparison.Compare(
+            baseline.Results,
+            candidate.Results,
+            new Dictionary<string, string>());
+
+        Assert.Empty(categorized.Regressions);
+        Assert.Empty(categorized.CategorySummary!.Categories);
+        Assert.Equal(
+            string.Join(
+                '\n',
+                "Case-level comparison",
+                "---------------------",
+                "Regressions:        0",
+                "Improvements:       0",
+                "Unchanged passes:   0",
+                "Unchanged failures: 0",
+                "",
+                "No compared cases."),
+            categorized.Report);
+    }
+
+    [Fact]
+    public void Compare_rejects_an_invalid_category_without_changing_the_case_counts()
+    {
+        var baseline = new[] { Case("CASE-001", passed: true), Case("CASE-002", passed: false) };
+        var candidate = new[] { Case("CASE-001", passed: false), Case("CASE-002", passed: true) };
+        var counted = EvaluationCaseComparison.Compare(baseline, candidate);
+
+        var missing = Assert.Throws<ArgumentException>(() =>
+            EvaluationCaseComparison.Compare(
+                baseline,
+                candidate,
+                new Dictionary<string, string> { ["CASE-001"] = "Retrieval" }));
+        var missingMap = Assert.Throws<ArgumentNullException>(() =>
+            EvaluationCaseComparison.Compare(baseline, candidate, null!));
+
+        Assert.Equal("categoryByCaseId", missing.ParamName);
+        Assert.Contains("CASE-002", missing.Message, StringComparison.Ordinal);
+        Assert.Contains("has no category", missing.Message, StringComparison.Ordinal);
+        Assert.Equal("categoryByCaseId", missingMap.ParamName);
+        Assert.Equal(["CASE-001"], Ids(counted.Regressions));
+        Assert.Equal(["CASE-002"], Ids(counted.Improvements));
+        Assert.Null(counted.CategorySummary);
     }
 
     [Fact]

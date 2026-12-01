@@ -13,7 +13,8 @@ using System.Globalization;
 // An empty run has no cases. It is still a run, and every case on the other side is unmatched.
 // A null case is invalid. It is not scored as a pass or a failure.
 // Report lists the four classification counts. Unmatched cases stay out of those counts.
-// This comparison does not apply the regression-gate policy and does not change its exit code.
+// When the caller assigns a category to each case, that same report appends the category summary.
+// The summary is diagnostic. This comparison does not apply the regression-gate policy and does not change its exit code.
 public sealed class EvaluationCaseComparison
 {
     private EvaluationCaseComparison(
@@ -22,7 +23,8 @@ public sealed class EvaluationCaseComparison
         IReadOnlyList<EvaluationCaseMatch> unchangedPasses,
         IReadOnlyList<EvaluationCaseMatch> unchangedFailures,
         IReadOnlyList<EvaluationUnmatchedCase> unmatchedBaselineCases,
-        IReadOnlyList<EvaluationUnmatchedCase> unmatchedCandidateCases)
+        IReadOnlyList<EvaluationUnmatchedCase> unmatchedCandidateCases,
+        EvaluationCategorySummary? categorySummary = null)
     {
         Regressions = regressions;
         Improvements = improvements;
@@ -30,6 +32,7 @@ public sealed class EvaluationCaseComparison
         UnchangedFailures = unchangedFailures;
         UnmatchedBaselineCases = unmatchedBaselineCases;
         UnmatchedCandidateCases = unmatchedCandidateCases;
+        CategorySummary = categorySummary;
     }
 
     public IReadOnlyList<EvaluationCaseMatch> Regressions { get; }
@@ -43,6 +46,8 @@ public sealed class EvaluationCaseComparison
     public IReadOnlyList<EvaluationUnmatchedCase> UnmatchedBaselineCases { get; }
 
     public IReadOnlyList<EvaluationUnmatchedCase> UnmatchedCandidateCases { get; }
+
+    public EvaluationCategorySummary? CategorySummary { get; }
 
     public string Report
     {
@@ -58,7 +63,13 @@ public sealed class EvaluationCaseComparison
                 CountLine("Unchanged passes:", UnchangedPasses.Count),
                 CountLine("Unchanged failures:", UnchangedFailures.Count)
             };
-            return string.Join('\n', lines);
+            var report = string.Join('\n', lines);
+            if (CategorySummary is null)
+            {
+                return report;
+            }
+
+            return report + "\n\n" + CategorySummary.Report;
         }
     }
 
@@ -150,6 +161,29 @@ public sealed class EvaluationCaseComparison
             unchangedFailures,
             unmatchedBaseline,
             unmatchedCandidate);
+    }
+
+    public static EvaluationCaseComparison Compare(
+        IReadOnlyList<EvaluationCaseResult> baseline,
+        IReadOnlyList<EvaluationCaseResult> candidate,
+        IReadOnlyDictionary<string, string> categoryByCaseId)
+    {
+        var comparison = Compare(baseline, candidate);
+        return comparison.WithCategorySummary(
+            EvaluationCategorySummary.Summarize(comparison, categoryByCaseId));
+    }
+
+    private EvaluationCaseComparison WithCategorySummary(EvaluationCategorySummary categorySummary)
+    {
+        ArgumentNullException.ThrowIfNull(categorySummary);
+        return new EvaluationCaseComparison(
+            Regressions,
+            Improvements,
+            UnchangedPasses,
+            UnchangedFailures,
+            UnmatchedBaselineCases,
+            UnmatchedCandidateCases,
+            categorySummary);
     }
 
     private static Dictionary<string, EvaluationCaseResult> Index(
